@@ -132,7 +132,7 @@ locale-gen zh_CN.UTF-8
 # Install client package separately from its official website if not already present.
 if ! command -v wechat >/dev/null 2>&1; then
   echo "NOTE: No desktop IM client found at /usr/bin/wechat."
-  echo "Install your official client package from its vendor website, then start im-session.service."
+  echo "Install your official client package from its vendor website, then start ${APP_DIR}-sess.service."
 fi
 
 id "$CLIENT_USER" >/dev/null 2>&1 || useradd -m -s /bin/bash "$CLIENT_USER"
@@ -168,9 +168,9 @@ os.chmod(sys.argv[1], 0o600)
 PY
 chown "$RELAY_USER:$RELAY_USER" "$CFG_FILE"
 
-cat > /etc/systemd/system/im-xvfb.service <<EOF
+cat > "/etc/systemd/system/${APP_DIR}-disp.service" <<EOF
 [Unit]
-Description=Xvfb virtual display :99
+Description=${APP_DIR} display
 After=network.target
 
 [Service]
@@ -183,11 +183,11 @@ RestartSec=5
 WantedBy=multi-user.target
 EOF
 
-cat > /etc/systemd/system/im-session.service <<EOF
+cat > "/etc/systemd/system/${APP_DIR}-sess.service" <<EOF
 [Unit]
-Description=Isolated desktop IM X11 session
-Requires=im-xvfb.service
-After=im-xvfb.service network-online.target
+Description=${APP_DIR} session
+Requires=${APP_DIR}-disp.service
+After=${APP_DIR}-disp.service network-online.target
 
 [Service]
 User=${CLIENT_USER}
@@ -205,12 +205,12 @@ RestartSec=15
 WantedBy=multi-user.target
 EOF
 
-cat > /etc/systemd/system/im-relay.service <<EOF
+cat > "/etc/systemd/system/${APP_DIR}.service" <<EOF
 [Unit]
-Description=Isolated Matrix notification & remote-view relay
-Requires=im-xvfb.service im-session.service
-PartOf=im-session.service
-After=im-xvfb.service im-session.service network-online.target
+Description=${APP_DIR} helper
+Requires=${APP_DIR}-disp.service ${APP_DIR}-sess.service
+PartOf=${APP_DIR}-sess.service
+After=${APP_DIR}-disp.service ${APP_DIR}-sess.service network-online.target
 
 [Service]
 User=${RELAY_USER}
@@ -238,27 +238,27 @@ RestartSec=3
 WantedBy=multi-user.target
 EOF
 
-cat > /etc/systemd/system/im-session-restart.path <<EOF
+cat > "/etc/systemd/system/${APP_DIR}-reload.path" <<EOF
 [Unit]
-Description=Watch session restart trigger
+Description=${APP_DIR} reload watcher
 
 [Path]
 PathExists=${RESTART_REQ}
-Unit=im-session-restart.service
+Unit=${APP_DIR}-reload.service
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
-cat > /etc/systemd/system/im-session-restart.service <<EOF
+cat > "/etc/systemd/system/${APP_DIR}-reload.service" <<EOF
 [Unit]
-Description=Restart IM session on trigger (rate-limited, no sudo)
+Description=${APP_DIR} reload action
 StartLimitIntervalSec=120
 StartLimitBurst=2
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'rm -f ${RESTART_REQ} && systemctl restart im-session.service'
+ExecStart=/bin/sh -c 'rm -f ${RESTART_REQ} && systemctl restart ${APP_DIR}-sess.service'
 EOF
 
 if [[ $NO_FIREWALL -eq 0 ]]; then
@@ -301,7 +301,7 @@ if [[ $NO_FIREWALL -eq 0 ]]; then
 fi
 
 systemctl daemon-reload
-systemctl enable --now im-xvfb.service im-session.service im-relay.service im-session-restart.path
+systemctl enable --now "${APP_DIR}-disp.service" "${APP_DIR}-sess.service" "${APP_DIR}.service" "${APP_DIR}-reload.path"
 
 echo ""
 echo "Done! Assigned identities:"
@@ -311,4 +311,5 @@ echo "  Install dir  : ${OPT_DIR}"
 echo "  Config file  : ${CFG_FILE}"
 echo "  Data dir     : ${DATA_DIR}"
 echo "  Process name : ${PROC_NAME}"
+echo "  Systemd units: ${APP_DIR}-disp.service, ${APP_DIR}-sess.service, ${APP_DIR}.service, ${APP_DIR}-reload.path"
 echo "Send !help in your Matrix room for commands."
