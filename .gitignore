@@ -1,0 +1,10 @@
+config.json
+*.log
+*.png
+__pycache__/
+*.pyc
+.DS_Store
+.env
+.env.*
+*.key
+*.pem

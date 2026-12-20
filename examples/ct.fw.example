@@ -1,0 +1,20 @@
+[OPTIONS]
+enable: 1
+policy_in: DROP
+policy_out: DROP
+ipfilter: 1
+macfilter: 1
+dhcp: 0
+ndp: 0
+radv: 0
+
+[RULES]
+OUT ACCEPT -dest <GATEWAY_IP> -p udp -dport 53
+OUT ACCEPT -dest <GATEWAY_IP> -p tcp -dport 53
+OUT REJECT -dest 10.0.0.0/8
+OUT REJECT -dest 172.16.0.0/12
+OUT REJECT -dest 192.168.0.0/16
+OUT REJECT -dest 100.64.0.0/10
+OUT REJECT -dest 169.254.0.0/16
+OUT REJECT -dest 224.0.0.0/4
+OUT ACCEPT

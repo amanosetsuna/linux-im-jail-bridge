@@ -1,0 +1,11 @@
+{
+  "homeserver": "https://matrix.example.org",
+  "access_token": "CHANGE_ME",
+  "room_id": "!roomid:matrix.example.org",
+  "allowed_user": "@you:matrix.example.org",
+  "heartbeat_hour": 9,
+  "display": ":99",
+  "process_name": "",
+  "action_delay_sec": 0.4,
+  "grid_step": 100
+}

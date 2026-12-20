@@ -1,0 +1,6 @@
+meta pkttype { broadcast, multicast } udp dport 67 accept
+meta pkttype { broadcast, multicast } counter drop
+fib daddr type local udp dport { 53, 67, 2004 } accept
+fib daddr type local tcp dport { 53, 2004 } accept
+fib daddr type local icmp type echo-request accept
+fib daddr type local counter jump handle_reject
