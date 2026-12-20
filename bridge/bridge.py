@@ -8,8 +8,11 @@ Features:
 - Separate unprivileged account + host-vocabulary dynamic process naming
 - Rate-limited, sudo-free !restart trigger via systemd PathExists
 """
+import asyncio
+import concurrent.futures
 import ctypes
 import importlib.util
+import io
 import json
 import os
 import queue
@@ -34,7 +37,25 @@ CONFIG_PATH = os.environ.get("WXBRIDGE_CONFIG", "/etc/jail-bridge/config.json")
 LOG_PATH = os.environ.get("WXBRIDGE_LOG", "/var/lib/jail-bridge/bridge.log")
 SHOT_DIR = os.environ.get("WXBRIDGE_SHOT_DIR", "/var/lib/jail-bridge/shots")
 RESTART_REQ_PATH = os.environ.get("WXBRIDGE_RESTART_REQ", "/var/lib/jail-bridge/restart.req")
+LIBS_DIR = os.environ.get("WXBRIDGE_LIBS", os.path.join(SCRIPT_DIR, "libs"))
+STORE_DIR = os.environ.get("WXBRIDGE_STORE_DIR", os.path.join(os.path.dirname(LOG_PATH), "nio_store"))
 START_TIME = time.time()
+BOOT_TS_MS = int(START_TIME * 1000)
+
+if os.path.isdir(LIBS_DIR) and LIBS_DIR not in sys.path:
+    sys.path.insert(0, LIBS_DIR)
+
+from nio import (
+    AsyncClient,
+    AsyncClientConfig,
+    InviteMemberEvent,
+    MegolmEvent,
+    RoomMessageText,
+    UploadResponse,
+)
+from nio.crypto.attachments import encrypt_attachment
+
+os.makedirs(STORE_DIR, exist_ok=True)
 
 
 def _load_module(name, path):
@@ -57,6 +78,9 @@ ALLOWED = CFG["allowed_user"]
 HEARTBEAT_HOUR = int(CFG.get("heartbeat_hour", 9))
 DISPLAY = CFG.get("display", ":99")
 PROC_NAME = str(os.environ.get("WXBRIDGE_PROC_NAME", CFG.get("process_name", ""))).strip()
+ENABLE_E2EE = bool(CFG.get("enable_e2ee", True))
+E2EE_ACTIVE = False
+CMD_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=1)
 
 UI = UI_MOD.UIDriver(
     display=DISPLAY,
@@ -98,50 +122,13 @@ def set_process_comm(name):
         log("Failed to set comm: %r" % (e,))
 
 
-# ---------------- Matrix Client ----------------
+# ---------------- Matrix Client (matrix-nio + E2EE) ----------------
 
-def _request(method, path, body=None, raw=None, content_type=None, timeout=60):
-    url = HS + path
-    headers = {"Authorization": "Bearer " + TOKEN}
-    data = None
-    if raw is not None:
-        data = raw
-        headers["Content-Type"] = content_type or "application/octet-stream"
-    elif body is not None:
-        data = json.dumps(body).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, method=method, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+def _whoami():
+    url = HS + "/_matrix/client/v3/account/whoami"
+    req = urllib.request.Request(url, headers={"Authorization": "Bearer " + TOKEN})
+    with urllib.request.urlopen(req, timeout=30) as resp:
         return json.loads(resp.read().decode("utf-8") or "{}")
-
-
-def with_retry(fn, tries=8):
-    delay = 2
-    for _ in range(tries):
-        try:
-            return fn()
-        except urllib.error.HTTPError as e:
-            if e.code in (400, 401, 403, 404):
-                log("matrix HTTP %s (no retry)" % e.code)
-                return None
-            log("matrix HTTP %s, retrying" % e.code)
-        except Exception as e:
-            log("matrix error %r, retrying" % (e,))
-        time.sleep(delay)
-        delay = min(delay * 2, 120)
-    return None
-
-
-def send_text(text):
-    def go():
-        txn = uuid.uuid4().hex
-        return _request(
-            "PUT",
-            "/_matrix/client/v3/rooms/%s/send/m.room.message/%s"
-            % (urllib.parse.quote(ROOM), txn),
-            {"msgtype": "m.text", "body": text},
-        )
-    return with_retry(go)
 
 
 def png_size(data):
@@ -150,53 +137,7 @@ def png_size(data):
     return (0, 0)
 
 
-def send_image(path, caption=None):
-    try:
-        try:
-            with open(path, "rb") as f:
-                data = f.read()
-        except OSError as e:
-            send_text("Failed to read screenshot: %r" % (e,))
-            return
-        w, h = png_size(data)
-        name = os.path.basename(path)
-
-        def up():
-            return _request(
-                "POST", "/_matrix/media/v3/upload?filename=" + urllib.parse.quote(name),
-                raw=data, content_type="image/png")
-        r = with_retry(up)
-        if not r or "content_uri" not in r:
-            send_text("Failed to upload screenshot")
-            return
-
-        def go():
-            txn = uuid.uuid4().hex
-            return _request(
-                "PUT",
-                "/_matrix/client/v3/rooms/%s/send/m.room.message/%s"
-                % (urllib.parse.quote(ROOM), txn),
-                {"msgtype": "m.image", "body": caption or name, "url": r["content_uri"],
-                 "info": {"mimetype": "image/png", "w": w, "h": h, "size": len(data)}})
-        with_retry(go)
-    finally:
-        if path.startswith(SHOT_DIR):
-            UI.safe_unlink(path)
-
-
 OUTQ = queue.Queue()
-
-
-def sender_loop():
-    while True:
-        kind, payload = OUTQ.get()
-        try:
-            if kind == "text":
-                send_text(payload)
-            elif kind == "image":
-                send_image(*payload)
-        except Exception as e:
-            log("sender error %r" % (e,))
 
 
 def say(text):
@@ -205,6 +146,202 @@ def say(text):
 
 def say_image(path, caption=None):
     OUTQ.put(("image", (path, caption)))
+
+
+def _trust_allowed_devices(client):
+    try:
+        if ALLOWED in client.device_store.users:
+            for dev in client.device_store[ALLOWED].values():
+                if not dev.verified:
+                    client.verify_device(dev)
+    except Exception as e:
+        log("device trust warning: %r" % (e,))
+
+
+async def _async_send_text(client, text):
+    for attempt in range(5):
+        try:
+            _trust_allowed_devices(client)
+            await client.room_send(
+                room_id=ROOM,
+                message_type="m.room.message",
+                content={"msgtype": "m.text", "body": text},
+                ignore_unverified_devices=True,
+            )
+            return
+        except Exception as e:
+            log("send_text error (%d): %r" % (attempt + 1, e))
+            await asyncio.sleep(min(2 ** attempt, 30))
+
+
+async def _async_send_image(client, path, caption=None):
+    try:
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError as e:
+            await _async_send_text(client, "Failed to read screenshot: %r" % (e,))
+            return
+        w, h = png_size(data)
+        name = os.path.basename(path)
+        room = client.rooms.get(ROOM)
+        is_enc = bool(room and room.encrypted)
+        for attempt in range(5):
+            try:
+                _trust_allowed_devices(client)
+                if is_enc:
+                    ciphertext, file_dict = encrypt_attachment(data)
+                    resp, _ = await client.upload(
+                        io.BytesIO(ciphertext),
+                        content_type="application/octet-stream",
+                        filename=name,
+                        filesize=len(ciphertext),
+                    )
+                    if not isinstance(resp, UploadResponse):
+                        raise RuntimeError("upload failed: %r" % (resp,))
+                    file_dict["url"] = resp.content_uri
+                    content = {
+                        "msgtype": "m.image",
+                        "body": caption or name,
+                        "file": file_dict,
+                        "info": {"mimetype": "image/png", "w": w, "h": h, "size": len(data)},
+                    }
+                else:
+                    resp, _ = await client.upload(
+                        io.BytesIO(data),
+                        content_type="image/png",
+                        filename=name,
+                        filesize=len(data),
+                    )
+                    if not isinstance(resp, UploadResponse):
+                        raise RuntimeError("upload failed: %r" % (resp,))
+                    content = {
+                        "msgtype": "m.image",
+                        "body": caption or name,
+                        "url": resp.content_uri,
+                        "info": {"mimetype": "image/png", "w": w, "h": h, "size": len(data)},
+                    }
+                await client.room_send(
+                    room_id=ROOM,
+                    message_type="m.room.message",
+                    content=content,
+                    ignore_unverified_devices=True,
+                )
+                return
+            except Exception as e:
+                log("send_image error (%d): %r" % (attempt + 1, e))
+                await asyncio.sleep(min(2 ** attempt, 30))
+        await _async_send_text(client, "Failed to upload screenshot")
+    finally:
+        if path.startswith(SHOT_DIR):
+            UI.safe_unlink(path)
+
+
+async def _outbox_worker(client):
+    loop = asyncio.get_running_loop()
+    while True:
+        kind, payload = await loop.run_in_executor(None, OUTQ.get)
+        try:
+            if kind == "text":
+                await _async_send_text(client, payload)
+            elif kind == "image":
+                await _async_send_image(client, *payload)
+        except Exception as e:
+            log("outbox error: %r" % (e,))
+
+
+def _run_command_safe(body):
+    try:
+        handle_command(body)
+    except Exception as e:
+        log("command error: %r" % (e,))
+        say("Command error: %r" % (e,))
+
+
+async def _matrix_main():
+    global E2EE_ACTIVE
+    user_id = str(CFG.get("user_id") or "").strip()
+    device_id = str(CFG.get("device_id") or "").strip()
+    if not user_id or not device_id:
+        who = _whoami()
+        user_id = who["user_id"]
+        device_id = who["device_id"]
+        CFG["user_id"] = user_id
+        CFG["device_id"] = device_id
+        with open(CONFIG_PATH, "w", encoding="utf-8") as cf:
+            json.dump(CFG, cf, ensure_ascii=False, indent=2)
+            cf.write("\n")
+
+    client_cfg = AsyncClientConfig(
+        max_limit_exceeded=0,
+        max_timeouts=0,
+        store_sync_tokens=True,
+        encryption_enabled=True,
+    )
+    client = AsyncClient(HS, user_id, device_id=device_id, store_path=STORE_DIR, config=client_cfg)
+    client.restore_login(user_id=user_id, device_id=device_id, access_token=TOKEN)
+    client.load_store()
+
+    if client.should_upload_keys:
+        await client.keys_upload()
+
+    async def on_message(room, event):
+        if room.room_id != ROOM or event.sender != ALLOWED:
+            return
+        if getattr(event, "server_timestamp", 0) < BOOT_TS_MS:
+            return
+        body = event.body or ""
+        if body.startswith("!"):
+            CMD_POOL.submit(_run_command_safe, body)
+
+    async def on_megolm(room, event):
+        if room.room_id == ROOM:
+            log("undecryptable Megolm event: session=%s sender=%s" % (event.session_id, event.sender))
+
+    async def on_invite(room, event):
+        if room.room_id == ROOM and event.membership == "invite" and event.state_key == user_id:
+            await client.room_join(room.room_id)
+
+    client.add_event_callback(on_message, RoomMessageText)
+    client.add_event_callback(on_megolm, MegolmEvent)
+    client.add_event_callback(on_invite, InviteMemberEvent)
+
+    await client.sync(timeout=10000, full_state=True)
+    if client.should_query_keys:
+        await client.keys_query()
+    _trust_allowed_devices(client)
+
+    room = client.rooms.get(ROOM)
+    if room is not None and not room.encrypted and ENABLE_E2EE:
+        await client.room_put_state(
+            room_id=ROOM,
+            event_type="m.room.encryption",
+            content={"algorithm": "m.megolm.v1.aes-sha2"},
+            state_key="",
+        )
+        await client.sync(timeout=5000)
+        room = client.rooms.get(ROOM)
+
+    E2EE_ACTIVE = bool(room and room.encrypted)
+    log("Matrix E2EE active=%s room=%s" % (E2EE_ACTIVE, ROOM))
+    say("Relay started (E2EE: %s | proc: `%s` | watcher: xprop -spy). Send !help for commands." % (
+        "Megolm" if E2EE_ACTIVE else "off", PROC_NAME or "python3"))
+
+    sender_task = asyncio.create_task(_outbox_worker(client))
+    try:
+        await client.sync_forever(timeout=30000, full_state=True)
+    finally:
+        sender_task.cancel()
+        await client.close()
+
+
+def matrix_thread_main():
+    while True:
+        try:
+            asyncio.run(_matrix_main())
+        except Exception as e:
+            log("Matrix loop error, retrying in 5s: %r" % (e,))
+            time.sleep(5)
 
 
 # ---------------- Helpers ----------------
@@ -395,8 +532,9 @@ def handle_command(text):
         say(HELP)
     elif cmd == "!status":
         wins = UI.list_windows(only_visible=False)
-        say("state: %s | windows: %d | proc: %s | watcher: xprop -spy | uptime: %s" % (
-            client_state(), len(wins), PROC_NAME or "python3", uptime_str()))
+        say("state: %s | e2ee: %s | windows: %d | proc: %s | watcher: xprop -spy | uptime: %s" % (
+            client_state(), "Megolm" if E2EE_ACTIVE else "off",
+            len(wins), PROC_NAME or "python3", uptime_str()))
     elif cmd == "!chats":
         with UI_LOCK:
             mw = UI.main_window()
@@ -485,57 +623,13 @@ def handle_command(text):
         say("Unknown command. Send !help for usage.")
 
 
-def sync_loop():
-    flt = json.dumps({"room": {"rooms": [ROOM], "timeline": {"limit": 20},
-                               "state": {"types": []}, "ephemeral": {"types": []},
-                               "account_data": {"types": []}},
-                      "presence": {"types": []}, "account_data": {"types": []}})
-    since = None
-    first = True
-    while True:
-        try:
-            q = "?timeout=30000&filter=" + urllib.parse.quote(flt)
-            if since:
-                q += "&since=" + urllib.parse.quote(since)
-            r = _request("GET", "/_matrix/client/v3/sync" + q, timeout=70)
-        except Exception as e:
-            log("sync error: %r" % (e,))
-            time.sleep(10)
-            continue
-        since = r.get("next_batch", since)
-        for rid in r.get("rooms", {}).get("invite", {}).keys():
-            if rid == ROOM:
-                try:
-                    _request("POST", "/_matrix/client/v3/join/%s" % urllib.parse.quote(rid), {})
-                except Exception as e:
-                    log("join failed: %r" % (e,))
-        if first:
-            first = False
-            continue
-        room = r.get("rooms", {}).get("join", {}).get(ROOM)
-        if not room:
-            continue
-        for ev in room.get("timeline", {}).get("events", []):
-            if ev.get("type") != "m.room.message" or ev.get("sender") != ALLOWED:
-                continue
-            body = ev.get("content", {}).get("body", "")
-            if body.startswith("!"):
-                try:
-                    handle_command(body)
-                except Exception as e:
-                    log("command error: %r" % (e,))
-                    say("Command error: %r" % (e,))
-
-
 def main():
     if PROC_NAME:
         set_process_comm(PROC_NAME)
-    threading.Thread(target=sender_loop, daemon=True).start()
-    threading.Thread(target=sync_loop, daemon=True).start()
+    threading.Thread(target=matrix_thread_main, daemon=True).start()
     threading.Thread(target=event_watcher_loop, daemon=True).start()
     threading.Thread(target=heartbeat_loop, daemon=True).start()
-    say("Relay started (proc: `%s`, watcher: xprop -spy). Send !help for commands." % (PROC_NAME or "python3"))
-    log("Started (proc=%s)" % (PROC_NAME or "python3"))
+    log("Started (E2EE / proc=%s)" % (PROC_NAME or "python3"))
     threading.Event().wait()
 
 

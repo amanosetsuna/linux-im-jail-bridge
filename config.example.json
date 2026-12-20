@@ -6,6 +6,7 @@
   "heartbeat_hour": 9,
   "display": ":99",
   "process_name": "",
+  "enable_e2ee": true,
   "action_delay_sec": 0.4,
   "grid_step": 100
 }

@@ -120,7 +120,9 @@ apt-get update
 apt-get install -y --no-install-recommends \
   curl ca-certificates locales fonts-noto-cjk \
   xvfb openbox dbus dbus-x11 xdotool x11-utils wmctrl imagemagick \
-  python3 python3-pil \
+  python3 python3-pil python3-olm python3-peewee python3-atomicwrites \
+  python3-cachetools python3-cryptography python3-aiohttp python3-aiofiles \
+  python3-h11 python3-h2 python3-jsonschema python3-pycryptodome python3-magic python3-pip \
   libnss3 libnspr4 libgbm1 libasound2t64 libpulse0 libxcb-cursor0 \
   libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-shape0 \
   libxcb-xkb1 libxkbcommon-x11-0 libegl1 libgl1 libglib2.0-0 libatk1.0-0 \
@@ -139,8 +141,12 @@ id "$CLIENT_USER" >/dev/null 2>&1 || useradd -m -s /bin/bash "$CLIENT_USER"
 id "$RELAY_USER" >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin -d "$DATA_DIR" "$RELAY_USER"
 
 install -d -m 0755 "$SES_DIR"
-install -d -m 0750 -o root -g "$RELAY_USER" "$OPT_DIR" "$ETC_DIR"
-install -d -m 0700 -o "$RELAY_USER" -g "$RELAY_USER" "$DATA_DIR" "$SHOT_DIR"
+install -d -m 0750 -o root -g "$RELAY_USER" "$OPT_DIR" "$OPT_DIR/libs" "$ETC_DIR"
+install -d -m 0700 -o "$RELAY_USER" -g "$RELAY_USER" "$DATA_DIR" "$SHOT_DIR" "$DATA_DIR/nio_store"
+
+pip3 install --break-system-packages --no-cache-dir --target "$OPT_DIR/libs" matrix-nio vodozemac
+chown -R "root:$RELAY_USER" "$OPT_DIR/libs"
+chmod -R u=rwX,g=rX,o= "$OPT_DIR/libs"
 
 install -m 0755 "$REPO_DIR/bridge/session.sh" "$SES_DIR/session.sh"
 install -m 0640 -o root -g "$RELAY_USER" "$REPO_DIR/bridge/bridge.py" "$OPT_DIR/bridge.py"
@@ -158,6 +164,7 @@ cfg = {
     "heartbeat_hour": 9,
     "display": ":99",
     "process_name": sys.argv[6],
+    "enable_e2ee": True,
     "action_delay_sec": 0.4,
     "grid_step": 100,
 }
@@ -226,6 +233,8 @@ Environment=WXBRIDGE_DIR=${OPT_DIR}
 Environment=WXBRIDGE_CONFIG=${CFG_FILE}
 Environment=WXBRIDGE_LOG=${LOG_FILE}
 Environment=WXBRIDGE_SHOT_DIR=${SHOT_DIR}
+Environment=WXBRIDGE_STORE_DIR=${DATA_DIR}/nio_store
+Environment=WXBRIDGE_LIBS=${OPT_DIR}/libs
 Environment=WXBRIDGE_RESTART_REQ=${RESTART_REQ}
 Environment=WXBRIDGE_SCRIPT=${OPT_DIR}/bridge.py
 Environment=WXBRIDGE_UI_DRIVER=${OPT_DIR}/ui_driver.py

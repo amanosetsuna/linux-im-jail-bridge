@@ -19,6 +19,7 @@ A lightweight, privacy-focused scaffolding for running a desktop IM client insid
 
 ### Features
 
+- **Matrix E2EE**: Uses `matrix-nio` + `vodozemac` for Megolm message encryption (`m.megolm.v1.aes-sha2`) and AES-256-CTR encrypted image attachments (automatically enabled when `enable_e2ee` is `true`; SQLite key store isolated under `0700` `nio_store`).
 - **Zero-polling event alerts**: `xprop -spy _NET_WM_STATE` blocks in the kernel (~0% idle CPU). On message attention, the relay briefly raises the window, takes a **read-only** snapshot of the left chat list sidebar, sends it to Matrix, and minimizes the window again.
 - **Explicit manual remote control**: `!shot` (with configurable coordinate grid), `!shot raw`, `!click X Y`, `!key <keysym>`, `!chats`, `!qr`, `!min`, `!status`, `!help`.
 - **Host-derived dynamic naming**: Setup prompts for custom client user, relay user, directory name, and process name. Pressing Enter harvests collision-checked word stems directly from the local host (`bridge/namegen.py`) with no small hardcoded wordlist.
@@ -59,6 +60,7 @@ Licensed under the **GNU General Public License v3.0** (`LICENSE`). Provided "as
 
 ### 主要特性
 
+- **Matrix 端到端加密（E2EE）**：内置 `matrix-nio` + `vodozemac` 支持 Megolm 消息加密（`m.megolm.v1.aes-sha2`）与 AES-256-CTR 加密图片附件（默认开启 `enable_e2ee: true`，密钥库隔离在 `0700` 的 `nio_store` 目录中）。
 - **零轮询事件提醒**：使用 `xprop -spy _NET_WM_STATE` 阻塞监听（空闲 CPU ≈ 0%）。收到新消息提醒时短暂还原窗口，截取**只读**的左侧会话列表发往 Matrix，然后立即最小化。
 - **纯手动远程控制**：`!shot`（可配置坐标网格）、`!shot raw`、`!click X Y`、`!key <keysym>`、`!chats`、`!qr`、`!min`、`!status`、`!help`。
 - **本机动态取材命名**：部署时提示自定义客户端用户名、转发用户名、目录名与进程名；直接回车则通过 `bridge/namegen.py` 从本机词典/系统文档/服务名动态采样并查重，不依赖硬编码小词库。
